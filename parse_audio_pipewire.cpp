@@ -1,17 +1,37 @@
+// MVE info: https://fallout.wiki/wiki/MVE_File_Format
+
 #include "parse_video.h"
 #include "parse_opcodes.h"
-
 #include "parse_audio_pipewire.h"
 
-#include <math.h>
-#include <pipewire/pipewire.h>
-#include <spa/utils/result.h>   //used for error handling
+#include <pipewire/log.h>
+
+// Pipewire stuff
 #include <spa/param/audio/format-utils.h>
+#include <spa/utils/ringbuffer.h>
+#include <pipewire/pipewire.h>
 
-extern video video_buffer;
+#define DEFAULT_RATE            (22050)
+#define DEFAULT_CHANNELS        (2)
+#define DEFAULT_VOLUME          (0.7f)
+#define BUFFER_SIZE             (8*1024)
+#define MIN_SIZE                (256)
+#define MAX_SIZE                BUFFER_SIZE
 
+struct pipewire_data {
+    struct pw_thread_loop *thread_loop;
+    struct pw_loop *loop;
+    struct pw_stream *stream;
+    int eventfd;
+    bool running;
 
-int delta_table_[256] = {
+    struct spa_ringbuffer ring;
+    int16_t buffer[BUFFER_SIZE * DEFAULT_CHANNELS];
+};
+
+//static int16_t samples[BUFFER_SIZE * DEFAULT_CHANNELS];
+
+int delta_table_p[256] = {
         0,      1,      2,      3,      4,      5,      6,      7,      8,      9,     10,     11,     12,     13,     14,     15,
        16,     17,     18,     19,     20,     21,     22,     23,     24,     25,     26,     27,     28,     29,     30,     31,
        32,     33,     34,     35,     36,     37,     38,     39,     40,     41,     42,     43,     47,     51,     56,     61,
@@ -30,221 +50,381 @@ int delta_table_[256] = {
       -16,    -15,    -14,    -13,    -12,    -11,    -10,     -9,     -8,     -7,     -6,     -5,     -4,     -3,     -2,     -1
 };
 
-void registry_event_global(void* data, uint32_t id,
-            uint32_t permissions, const char* type,
-            uint32_t version, const struct spa_dict* props);
-
-
-struct data {
-    // int pending;
-    struct pw_main_loop* loop;
-    struct pw_stream*    stream;
-    double accumulator;
+#pragma pack(push,1)
+struct audio_frame {
+    uint16_t index;
+    uint16_t mask;
+    uint16_t length;
+    uint8_t data[];
 };
-struct pw_registry_events reg_events = {
-    PW_VERSION_REGISTRY_EVENTS,
-    .global = registry_event_global
-};
+#pragma pack(pop)
 
-// void on_core_done(void* data, uint32_t id, int seq)
-// {
-//     struct data* d = (struct data*)data;
-//     if (id == PW_ID_CORE && seq == d->pending) {
-//         pw_main_loop_quit(d->loop);
-//     }
-// }
 
-// void roundtrip(struct pw_core* core, struct pw_main_loop* loop)
-// {
-//     static const struct pw_core_events core_events = {
-//         PW_VERSION_CORE_EVENTS,
-//         .done = on_core_done
-//     };
-//     struct data d = {.loop = loop};
-//     struct spa_hook core_listener;
-//     int err;
-//     pw_core_add_listener(core, &core_listener, &core_events, &d);
-//     d.pending = pw_core_sync(core, PW_ID_CORE, 0);
-//     if ((err = pw_main_loop_run(loop)) < 0) {
-//         printf("pipewire: main_loop_run error: %d, %s\n", err, spa_strerror(err));
-//     }
-//     spa_hook_remove(&core_listener);
-// }
-
-#define DEFAULT_RATE        (44100)
-#define DEFAULT_CHANNELS    (2)
-#define DEFAULT_VOLUME      (0.02)
-#define DEFAULT_TONE        (440)
-#define DEFAULT_BITS        int16_t
-
-void on_process(void* userdata)
+/* this can be called from any thread with a block of samples to write into
+ * the ringbuffer. It will block until all data has been written */
+static void pipewire_push_samples(void *userdata, int16_t *samples, uint32_t n_samples)
 {
-    struct data* d = (data*)userdata;
-    struct pw_buffer*  pw_b;
-    struct spa_buffer* sp_b;
-    int c, frames, stride;
-    DEFAULT_BITS* dst;               //might be assuming 16bit?
+    struct pipewire_data *data = (pipewire_data *) userdata;
+    int32_t filled;
+    uint32_t index;
+    uint32_t avail;
+    uint32_t stride = sizeof(int16_t) * DEFAULT_CHANNELS;
+    uint64_t count;
+    int16_t *s = samples;
 
-    if ((pw_b = pw_stream_dequeue_buffer(d->stream)) == NULL) {
+    while (n_samples > 0) {
+        while (true) {
+            filled = spa_ringbuffer_get_write_index(&data->ring, &index);
+            /* we xrun, this can not happen because we never read more
+             * than what there is in the ringbuffer and we never write more than
+             * what is left */
+            spa_assert(filled >= 0);
+            spa_assert(filled <= BUFFER_SIZE);
+
+            /* this is how much samples we can write */
+            avail = BUFFER_SIZE - filled;
+            if (avail > 0)
+                break;
+
+            /* no space.. block and wait for free space */
+            spa_system_eventfd_read(data->loop->system, data->eventfd, &count);
+        }
+        if (avail > n_samples)
+            avail = n_samples;
+
+        spa_ringbuffer_write_data(&data->ring,
+                                  data->buffer, BUFFER_SIZE * stride,
+                                  (index % BUFFER_SIZE) * stride,
+                                  s, avail * stride);
+
+        s += avail * DEFAULT_CHANNELS;
+        n_samples -= avail;
+
+        /* and advance the ringbuffer */
+        spa_ringbuffer_write_update(&data->ring, index + avail);
+    }
+
+}
+
+/* our data processing function is in general:
+ *
+ *  struct pw_buffer *b;
+ *  b = pw_stream_dequeue_buffer(stream);
+ *
+ *  .. generate stuff in the buffer ...
+ *  In this case we read samples from a ringbuffer. The ringbuffer is
+ *  filled up by another thread.
+ *
+ *  pw_stream_queue_buffer(stream, b);
+ */
+static void pipewire_on_process(void *userdata)
+{
+    struct pipewire_data *data = (pipewire_data *) userdata;
+    struct pw_buffer *b;
+    struct spa_buffer *buf;
+    uint8_t *p;
+    uint32_t index, to_read, to_silence;
+    int32_t avail, n_frames, stride;
+
+    if ((b = pw_stream_dequeue_buffer(data->stream)) == NULL) {
         pw_log_warn("out of buffers: %m");
         return;
     }
 
-    sp_b = pw_b->buffer;
-    //might be assuming 16bit?
-    if ((dst = (DEFAULT_BITS*)sp_b->datas[0].data) == NULL) {
+    buf = b->buffer;
+    if ((p = (uint8_t *) buf->datas[0].data) == NULL)
         return;
+
+    /* the amount of space in the ringbuffer and the read index */
+    avail = spa_ringbuffer_get_read_index(&data->ring, &index);
+
+    stride = sizeof(int16_t) * DEFAULT_CHANNELS;
+    n_frames = buf->datas[0].maxsize / stride;
+    if (b->requested)
+        n_frames = SPA_MIN((int32_t)b->requested, n_frames);
+
+    /* we can read if there is something available */
+    to_read = avail > 0 ? SPA_MIN(avail, n_frames) : 0;
+    /* and fill the remainder with silence */
+    to_silence = n_frames - to_read;
+
+    if (to_read > 0) {
+        /* read data into the buffer */
+        spa_ringbuffer_read_data(&data->ring,
+                                 data->buffer, BUFFER_SIZE * stride,
+                                 (index % BUFFER_SIZE) * stride,
+                                 p, to_read * stride);
+        /* update the read pointer */
+        spa_ringbuffer_read_update(&data->ring, index + to_read);
     }
+    if (to_silence > 0)
+        /* set the rest of the buffer to silence */
+        memset(SPA_PTROFF(p, to_read * stride, void), 0, to_silence * stride);
 
-    stride = sizeof(DEFAULT_BITS) * DEFAULT_CHANNELS;
-    frames = sp_b->datas[0].maxsize/stride;
+    buf->datas[0].chunk->offset = 0;
+    buf->datas[0].chunk->stride = stride;
+    buf->datas[0].chunk->size = n_frames * stride;
 
-    if (pw_b->requested) {
-        frames = SPA_MIN(pw_b->requested, frames);
-    }
-    for (int i = 0; i < frames; i++)
-    {
-        d->accumulator += M_PI*2 * DEFAULT_TONE / DEFAULT_RATE;
-        if (d->accumulator >= M_PI*2) {
-            d->accumulator -= M_PI*2;
-        }
-        /* sin() gives a value between -1.0 and 1.0, we first apply
-        * the volume and then scale with 32767.0 to get a 16 bits value
-        * between [-32767 32767].
-        * Another common method to convert a double to
-        * 16 bits is to multiple by 32768.0 and then clamp to
-        * [-32768 32767] to get the full 16 bits range. */
+    pw_stream_queue_buffer(data->stream, b);
 
-        int16_t val = sin(d->accumulator) * DEFAULT_VOLUME*32767.0;
-        for (int c = 0; c < DEFAULT_CHANNELS; c++)
-        {
-            *dst++ = val;
-        }
-    }
-
-    sp_b->datas[0].chunk->offset = 0;
-    sp_b->datas[0].chunk->stride = stride;
-    sp_b->datas[0].chunk->size   = frames*stride;
-
-    pw_stream_queue_buffer(d->stream, pw_b);
+    /* signal the main thread to fill the ringbuffer, we can only do this, for
+     * example when the available ringbuffer space falls below a certain
+     * level. */
+    spa_system_eventfd_write(data->loop->system, data->eventfd, 1);
 }
 
-struct pw_stream_events stream_events = {
+static const struct pw_stream_events stream_events = {
     PW_VERSION_STREAM_EVENTS,
-    .process = on_process
+    .process = pipewire_on_process,
 };
 
+extern video video_buffer;
+static struct pipewire_data data_global;
 
-void init_audio_pipewire(uint8_t* buff, uint8_t version)
+int pipewire_init(void)
 {
+#if 1
+    // NOTE: Set some sane default values for testing
+    //       Setting these dynamically is not implemented!
+    video_buffer.audio_channels = 2;
+    video_buffer.audio_rate     = 22050;
+    video_buffer.audio_bits     = 16;
+    video_buffer.audio_compress = 1;
+
+    int fps = 15;
+    int samples_per_frame = video_buffer.audio_rate / fps;
+    video_buffer.audio_samples_per_frame = samples_per_frame;
+
+    // NOTE: Static value copied from ALSA player side
+    int buff_size = 88280;
+
+    //allocate buffer
+    if (!video_buffer.audio_buff) {
+        video_buffer.audio_buff = (int16_t*) calloc(buff_size * sizeof(int16_t), 1);
+    }
+
+    video_buffer.audio_buff_size = buff_size;
+#endif
+
+
+    // Pipewire specific stuff starts here
+    memset(&data_global, 0, sizeof(data_global));
+
+    const struct spa_pod *params[1];
+    uint8_t buffer[1024];
+    struct pw_properties *props;
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+
+    //setenv("PIPEWIRE_DEBUG", "4", 1);  // must be before pw_init()
     pw_init(0, NULL);
+    //pw_log_set_level(SPA_LOG_LEVEL_DEBUG);
 
-    printf("pipewire initialized\n");
-    printf("headers version: %s\n", pw_get_headers_version());
-    printf("library version: %s\n", pw_get_library_version());
+    data_global.thread_loop = pw_thread_loop_new("audio-src", NULL);
+    data_global.loop = pw_thread_loop_get_loop(data_global.thread_loop);
+    data_global.running = true;
 
-    struct data d = {0};
-    const struct spa_pod* params[1];
-    uint8_t audio_buff[1024];
-    struct spa_pod_builder pod_b = SPA_POD_BUILDER_INIT(audio_buff,sizeof(audio_buff));
+    pw_thread_loop_lock(data_global.thread_loop);
+    //pw_loop_add_signal(data_global.loop, SIGINT, do_quit, &data_global);
+    //pw_loop_add_signal(data_global.loop, SIGTERM, do_quit, &data_global);
 
-    d.loop   = pw_main_loop_new(NULL);
-    d.stream = pw_stream_new_simple(
-        pw_main_loop_get_loop(d.loop),
-        "audio-src",
-        pw_properties_new(
-            PW_KEY_MEDIA_TYPE, "Audio",
-            PW_KEY_MEDIA_CATEGORY, "Playback",
-            PW_KEY_MEDIA_ROLE, "Music",
-            NULL
-        ),
+    spa_ringbuffer_init(&data_global.ring);
+    if ((data_global.eventfd = spa_system_eventfd_create(data_global.loop->system, SPA_FD_CLOEXEC)) < 0)
+        return data_global.eventfd;
+
+    pw_thread_loop_start(data_global.thread_loop);
+
+    props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
+                              PW_KEY_MEDIA_CATEGORY, "Playback",
+                              PW_KEY_MEDIA_ROLE, "Music",
+                              NULL);
+
+    data_global.stream = pw_stream_new_simple(
+        data_global.loop,
+        "audio-src-ring",
+        props,
         &stream_events,
-        &d
-    );
+        &data_global);
 
-    struct spa_audio_info_raw trash = {
-        .format   = SPA_AUDIO_FORMAT_S16,
-        .flags    = 0,
-        .rate     = DEFAULT_RATE,
-        .channels = DEFAULT_CHANNELS,
-        .position = {0}
+    /* Make one parameter with the supported formats. The SPA_PARAM_EnumFormat
+     * id means that this is a format enumeration (of 1 value). */
+    struct spa_audio_info_raw spa_raw_thingie = {
+        .format     = SPA_AUDIO_FORMAT_S16,
+        .flags      = 0,
+        .rate       = DEFAULT_RATE,
+        .channels   = DEFAULT_CHANNELS,
+        .position   = {}
     };
 
-    //TODO: need to handle audio configs per file here
-    params[0] = spa_format_audio_raw_build(
-        &pod_b, SPA_PARAM_EnumFormat,
-        &trash
-    );
+    params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &spa_raw_thingie);
 
-    pw_stream_connect(
-        d.stream,
-        PW_DIRECTION_OUTPUT,
-        PW_ID_ANY,
-        (pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT |
-                          PW_STREAM_FLAG_MAP_BUFFERS |
-                          PW_STREAM_FLAG_RT_PROCESS),
-        params, 1
-    );
+    /* Now connect this stream. We ask that our process function is
+     * called in a realtime thread. */
+    pw_stream_connect(data_global.stream,
+                      PW_DIRECTION_OUTPUT,
+                      PW_ID_ANY,
+                      (pw_stream_flags) (PW_STREAM_FLAG_AUTOCONNECT |
+                      PW_STREAM_FLAG_MAP_BUFFERS |
+                      PW_STREAM_FLAG_RT_PROCESS),
+                      params, 1);
 
-    pw_main_loop_run(d.loop);
+    /* prefill the ringbuffer */
+    // Do we need this?
+    //int16_t empty_samples[BUFFER_SIZE * DEFAULT_CHANNELS] = {0};
+    //pipewire_push_samples(&data_global, empty_samples, BUFFER_SIZE);
 
-    pw_stream_destroy(d.stream);
-    pw_main_loop_destroy(d.loop);
+    pw_thread_loop_start(data_global.thread_loop);
+    pw_thread_loop_unlock(data_global.thread_loop);
 
+    return 0;
+}
 
-    // struct pw_main_loop* loop;
-    // struct pw_context*   ctx;
-    // struct pw_core*      core;
-    // struct pw_registry*  reg;
-    // struct spa_hook      reg_listener;
+#if 0 // NOTE: Needs refactoring!
+int pipewire_shutdown(void)
+{
+    pw_thread_loop_lock(data.thread_loop);
+    pw_stream_destroy(data.stream);
+    pw_thread_loop_unlock(data.thread_loop);
+    pw_thread_loop_destroy(data.thread_loop);
+    close(data.eventfd);
+    pw_deinit();
+}
+#endif
 
-    // loop = pw_main_loop_new(NULL /*properties*/);
-    // ctx  = pw_context_new(
-    //     pw_main_loop_get_loop(loop),
-    //     NULL,       //properties
-    //     0           //user data size
-    // );
+void decompress_16_p(uint8_t* buff, int len)
+{
+    int16_t* buff_16 = (int16_t*)buff;
+    int16_t* audio_buff = video_buffer.audio_buff;
+    if (video_buffer.audio_channels == 1) {     //mono
+        // int16_t last = buff_16[0];
+        // for (int i = 0; i < len; i++)
+        // {
+        //     int16_t curr = delta_table_p[buff[i]] + last;
+        //     audio_buff[i] = curr*video_buffer.audio_volume/8;
+        //     last = curr;
+        // }
 
-    // core = pw_context_connect(
-    //     ctx,
-    //     NULL,       //properties
-    //     0           //user data size
-    // );
+        int16_t l_last = buff_16[0];
+        int16_t r_last = buff_16[0];
+        for (int i = 0; i < len; i++)
+        {
+            int idx   = i*2;
+            int val_l = buff[i];
+            // int val_r = buff[idx+1];
+            int16_t l_curr = delta_table_p[val_l] + l_last;
+            int16_t r_curr = delta_table_p[val_l] + r_last;
 
-    // if (core == NULL) {
-    //     printf("failed to connect pipewire\n");
-    //     return;
-    // }
+            audio_buff[idx +0] = l_curr *video_buffer.audio_volume; // /8;
+            audio_buff[idx +1] = r_curr *video_buffer.audio_volume; // /8;
 
-    // reg = pw_core_get_registry(
-    //     core,
-    //     PW_VERSION_REGISTRY,
-    //     0           //user data size
-    // );
+            l_last = l_curr;
+            r_last = r_curr;
+        }
 
-    // // spa_zero(reg_listener);      //why not in part 3?
-    // pw_registry_add_listener(
-    //     reg,
-    //     &reg_listener,
-    //     &reg_events,
-    //     NULL
-    // );
+    }
+    if (video_buffer.audio_channels == 2) {     //stereo
+        int16_t l_last = buff_16[0];
+        int16_t r_last = buff_16[1];
 
-    // pw_main_loop_run(loop);
-    // roundtrip(core, loop);
+        for (int i = 2; i < len/2; i++)
+        {
+            int idx   = i*2;
+            int val_l = buff[idx+0];
+            int val_r = buff[idx+1];
+            int16_t l_curr = delta_table_p[val_l] + l_last;
+            int16_t r_curr = delta_table_p[val_r] + r_last;
 
-    // pw_proxy_destroy((struct pw_proxy*)reg);
-    // pw_core_disconnect(core);
-    // pw_context_destroy(ctx);
-    // pw_main_loop_destroy(loop);
+            audio_buff[idx +0] = l_curr *video_buffer.audio_volume; // /8;
+            audio_buff[idx +1] = r_curr *video_buffer.audio_volume; // /8;
 
-
+            l_last = l_curr;
+            r_last = r_curr;
+        }
+    }
 
 }
 
-void registry_event_global(void* data, uint32_t id,
-            uint32_t permissions, const char* type,
-            uint32_t version, const struct spa_dict* props)
+//stereo
+void decompress_8_p(uint8_t* buff, int len)
 {
-    printf("object: id:%u type:%s/%d\n", id, type, version);
+    int8_t* audio_buff = (int8_t*)video_buffer.audio_buff;
+    if (video_buffer.audio_channels == 1) {     //mono
+        static int8_t last = buff[0];
+        for (int i = 0; i < len; i++)
+        {
+            int8_t curr = delta_table_p[buff[i]] + last;
+            audio_buff[i] = curr*video_buffer.audio_volume; // /8;
+            last = curr;
+        }
+    }
+
+    if (video_buffer.audio_channels == 2) {     //stereo
+        static int8_t l_last = buff[0];
+        static int8_t r_last = buff[1];
+        for (int i = 2; i < len; i++)
+        {
+            int8_t l_curr = delta_table_p[buff[i*2 +0]] + l_last;
+            int8_t r_curr = delta_table_p[buff[i*2 +1]] + r_last;
+
+            audio_buff[i*2 +0] = (l_curr)*video_buffer.audio_volume; // /8;
+            audio_buff[i*2 +1] = (r_curr)*video_buffer.audio_volume; // /8;
+
+            l_last = l_curr;
+            r_last = r_curr;
+        }
+    }
+
+}
+
+void pipewire_process_audio(uint8_t* buffer, opcodeinfo op)
+{
+    audio_frame* frame = (audio_frame*)buffer;
+    //TODO: docs are wrong for frame.length
+    //      actual input length is frame.length/(bytes per channel)
+    //      actual output length is frame.length
+
+    // video_buffer.audio_calc_rate += frame->length;
+    if (video_buffer.audio_compress == 0) {
+        // memcpy(video_buffer.audio_buff, frame->data, op.size-8);
+        int8_t* audio_buff_8 = (int8_t*)video_buffer.audio_buff;
+        if (video_buffer.audio_bits == 8) {
+            if (video_buffer.audio_channels == 1) {
+                for (int i = 0; i < op.size-8; i++)
+                {
+                    int8_t sample = frame->data[i];
+                    audio_buff_8[i] = sample*video_buffer.audio_volume;
+                }
+            }
+            if (video_buffer.audio_channels == 2) {
+                for (int i = 0; i < (op.size-8)/2; i++)
+                {
+                    int8_t l_curr = frame->data[i*2 +0];
+                    int8_t r_curr = frame->data[i*2 +1];
+                    audio_buff_8[i*2 +0] = l_curr*video_buffer.audio_volume;
+                    audio_buff_8[i*2 +1] = r_curr*video_buffer.audio_volume;
+                }
+            }
+        }
+        // for (int i = 0; i < op.size-8; i++)
+        // {
+        //     int16_t sample = *(int16_t*)frame->data[i];
+        //     video_buffer.audio_buff[i] = sample*video_buffer.audio_volume/8;
+        // }
+    }
+
+    // if (video_buffer.audio_compress == 1) {
+    uint8_t decompress_buff[65536] = {0};
+    memcpy(decompress_buff, frame->data, op.size-8);
+    if (video_buffer.audio_bits == 8 ) {
+        decompress_8_p(decompress_buff, op.size-8);
+    }
+    if (video_buffer.audio_bits == 16) {
+        decompress_16_p(decompress_buff, op.size-8);
+    }
+    // }
+
+    int len = frame->length / 4;  //total number of samples in this chunk
+    int16_t* audio_buff = (int16_t*)video_buffer.audio_buff;
+
+    fprintf(stderr, "audio_buff len: %d\n", len);
+    pipewire_push_samples(&data_global, audio_buff, len);
 }
